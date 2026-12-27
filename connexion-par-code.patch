@@ -1123,7 +1123,7 @@ index 0000000..3adb81a
 +-----END CERTIFICATE-----
 +)PEM"
 diff --git a/src/common/http_client.cpp b/src/common/http_client.cpp
-index b279f55..f8678eb 100644
+index b279f55..c0b8e87 100644
 --- a/src/common/http_client.cpp
 +++ b/src/common/http_client.cpp
 @@ -1,9 +1,11 @@
@@ -1138,7 +1138,7 @@ index b279f55..f8678eb 100644
  #include "newpipe/log.hpp"
  #ifdef __SWITCH__
  #include <curl/curl.h>
-@@ -51,6 +53,29 @@ std::string error_excerpt(const std::string& body) {
+@@ -51,6 +53,39 @@ std::string error_excerpt(const std::string& body) {
      return text;
  }
  
@@ -1146,16 +1146,20 @@ index b279f55..f8678eb 100644
 +#include "google_roots.inc"
 +    ;
 +
-+// The file curl reads the root certificates from, written once per run. Empty when curl uses
-+// the console's own TLS service, which has its own roots, or when the file cannot be written.
-+const std::string& google_roots_path() {
-+    static const std::string path = []() -> std::string {
++// devkitPro's curl speaks TLS through the console's own service, which has its own roots.
++bool uses_console_tls() {
++    static const bool console = []() {
 +        const curl_version_info_data* info = curl_version_info(CURLVERSION_NOW);
 +        const std::string backend = info && info->ssl_version ? info->ssl_version : "";
 +        logf("http: tls=%s", backend.c_str());
-+        if (backend.rfind("libnx", 0) == 0) {
-+            return {};
-+        }
++        return backend.rfind("libnx", 0) == 0;
++    }();
++    return console;
++}
++
++// Google's roots as a file for curl, written once per run. Empty when it cannot be written.
++const std::string& google_roots_path() {
++    static const std::string path = []() -> std::string {
 +        const std::string file = app_file_path("google-roots.pem");
 +        std::ofstream output(file, std::ios::binary | std::ios::trunc);
 +        output << kGoogleRoots;
@@ -1165,10 +1169,16 @@ index b279f55..f8678eb 100644
 +    return path;
 +}
 +
++// The handshake failed, so nothing of the request was sent.
++bool is_tls_failure(CURLcode result) {
++    return result == CURLE_PEER_FAILED_VERIFICATION || result == CURLE_SSL_CONNECT_ERROR
++        || result == CURLE_SSL_CACERT_BADFILE;
++}
++
  // curl progress callback: a non-zero return aborts the transfer.
  int abort_requested(void* flag, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
      return static_cast<const std::atomic<bool>*>(flag)->load() ? 1 : 0;
-@@ -74,19 +99,32 @@ httplib::Headers to_headers(const std::vector<HttpHeader>& headers) {
+@@ -74,19 +109,32 @@ httplib::Headers to_headers(const std::vector<HttpHeader>& headers) {
  }
  #endif
  
@@ -1205,7 +1215,7 @@ index b279f55..f8678eb 100644
      struct curl_slist* header_list = nullptr;
      for (const auto& header : headers) {
          const std::string line = header.name + ": " + header.value;
-@@ -95,14 +133,26 @@ std::optional<std::string> HttpsHttpClient::get(
+@@ -95,14 +143,26 @@ std::optional<std::string> HttpsHttpClient::get(
  
      curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
      curl_easy_setopt(curl, CURLOPT_HTTPHEADER, header_list);
@@ -1224,7 +1234,7 @@ index b279f55..f8678eb 100644
 -    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
 +    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, secure ? 1L : 0L);
 +    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, secure ? 2L : 0L);
-+    if (secure && !google_roots_path().empty()) {
++    if (secure && !uses_console_tls() && !google_roots_path().empty()) {
 +        curl_easy_setopt(curl, CURLOPT_CAINFO, google_roots_path().c_str());
 +    }
 +    if (secure) {
@@ -1236,36 +1246,46 @@ index b279f55..f8678eb 100644
      curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
      if (abort_flag_) {
          curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-@@ -110,7 +160,7 @@ std::optional<std::string> HttpsHttpClient::get(
+@@ -110,9 +170,16 @@ std::optional<std::string> HttpsHttpClient::get(
          curl_easy_setopt(curl, CURLOPT_XFERINFODATA, const_cast<std::atomic<bool>*>(abort_flag_));
      }
      curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
 -    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response_body);
+-
+-    const CURLcode result = curl_easy_perform(curl);
 +    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &answer.body);
- 
-     const CURLcode result = curl_easy_perform(curl);
++
++    CURLcode result = curl_easy_perform(curl);
++    if (secure && uses_console_tls() && is_tls_failure(result) && !google_roots_path().empty()) {
++        // An older firmware may lack Google's present roots: once more with ours.
++        logf("http: tls curl=%d, trying again with the app's roots", static_cast<int>(result));
++        answer.body.clear();
++        curl_easy_setopt(curl, CURLOPT_CAINFO, google_roots_path().c_str());
++        result = curl_easy_perform(curl);
++    }
      long status_code = 0;
-@@ -120,140 +170,74 @@ std::optional<std::string> HttpsHttpClient::get(
+     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status_code);
+ 
+@@ -120,140 +187,74 @@ std::optional<std::string> HttpsHttpClient::get(
      curl_easy_cleanup(curl);
  
      if (result != CURLE_OK || status_code < 200 || status_code >= 300) {
 -        logf("http: GET failed url=%s curl=%d status=%ld body=%s", url.c_str(), static_cast<int>(result),
 -             status_code, error_excerpt(response_body).c_str());
 -        return std::nullopt;
--    }
--
--    logf("http: GET ok url=%s bytes=%zu", url.c_str(), response_body.size());
--    return response_body;
 +        logf("http: %s failed url=%s curl=%d status=%ld body=%s", method, url.c_str(), static_cast<int>(result),
 +             status_code, error_excerpt(answer.body).c_str());
 +    } else {
 +        logf("http: %s ok url=%s bytes=%zu", method, url.c_str(), answer.body.size());
-+    }
+     }
+-
+-    logf("http: GET ok url=%s bytes=%zu", url.c_str(), response_body.size());
+-    return response_body;
 +    if (result == CURLE_OK) {
 +        answer.status = static_cast<int>(status_code);
 +    } else {
 +        answer.body.clear();
-+        answer.certificate_failed = result == CURLE_PEER_FAILED_VERIFICATION;
++        answer.certificate_failed = secure && is_tls_failure(result);
 +    }
 +    return answer;
  #else
