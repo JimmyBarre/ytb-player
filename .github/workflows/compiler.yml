@@ -1,0 +1,24 @@
+# Compile YTB Player avec la connexion par code : Actions > Compiler > Run workflow.
+name: Compiler
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  nro:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Connexion par code
+        run: git apply connexion-par-code.patch
+      - name: Compilation
+        env:
+          PORTLIBS_DIR: ${{ github.workspace }}/.cache/portlibs-switch
+        run: ./build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ytb-player
+          path: cmake-build-switch/ytb-player.nro
+          if-no-files-found: error
